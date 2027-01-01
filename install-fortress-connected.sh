@@ -4,14 +4,15 @@
 # Installs Fortress Connected and selected Source-game content using SteamCMD.
 # Dedicated-server launch/service setup is intentionally omitted until the
 # correct FC dedicated launch procedure has been verified.
-# v0.1.2: root confirmation, optional HL2/TF2 installs, and temporary ingress cap.
+# v0.1.3: use TF2 dedicated-server assets; explicitly avoid Workshop downloads.
 
 set -Eeuo pipefail
 umask 022
 
-readonly SCRIPT_VERSION="0.1.2"
+readonly SCRIPT_VERSION="0.1.3"
 readonly FC_APP_ID="3561600"
-readonly TF2_APP_ID="440"
+readonly TF2_APP_ID="232250"
+readonly TF2_CLIENT_APP_ID="440"
 readonly HL2_APP_ID="220"
 readonly CSS_APP_ID="240"
 readonly HL2DM_APP_ID="320"
@@ -307,6 +308,8 @@ LOG_DIR="$STEAM_LIBRARY/logs"
 STEAMCMD="$STEAMCMD_DIR/steamcmd.sh"
 FC_DIR="$STEAM_COMMON_DIR/Fortress Connected"
 TF2_DIR="$STEAM_COMMON_DIR/Team Fortress 2"
+TF2_INSTALL_CLEAN=0
+if [[ ! -e "$TF2_DIR" ]]; then TF2_INSTALL_CLEAN=1; fi
 HL2_DIR="$STEAM_COMMON_DIR/Half-Life 2"
 CSS_DIR="$STEAM_COMMON_DIR/Counter-Strike Source"
 HL2DM_DIR="$STEAM_COMMON_DIR/Half-Life 2 Deathmatch"
@@ -380,6 +383,8 @@ esac
 
 say ""
 say "Fortress Connected (AppID ${FC_APP_ID}) will be installed."
+say "Team Fortress 2 will use the dedicated-server content package (AppID ${TF2_APP_ID}), not the full client package (AppID ${TF2_CLIENT_APP_ID})."
+say "Workshop policy: this installer does not request or download Workshop items."
 say ""
 say "${BOLD_RED}Fortress Connected requires Half-Life 2 and Team Fortress 2 to be installed.${RESET}"
 say "${RED}Fortress Connected cannot run without BOTH of these games installed.${RESET}"
@@ -388,6 +393,7 @@ say ""
 WANT_HL2=0
 WANT_TF2=0
 if ask "Do you want to install Half-Life 2 now?" Y; then WANT_HL2=1; fi
+say "TF2 content source: dedicated-server package AppID ${TF2_APP_ID}."
 if ask "Do you want to install Team Fortress 2 now?" Y; then WANT_TF2=1; fi
 
 say ""
@@ -429,12 +435,45 @@ else
 fi
 
 LOG_FILE="$LOG_DIR/steamcmd-install-$(date +%Y%m%d-%H%M%S).log"
+
+# A previous installer revision used AppID 440 (the full TF2 client). The
+# dedicated-server package (AppID 232250) has its own tf/ content depot and is
+# much smaller. If an old, unmarked Team Fortress 2 directory exists, offer to
+# move it aside rather than leaving the full-client files mixed into the new
+# dedicated-server install. The backup is retained; nothing is deleted here.
+if (( WANT_TF2 )) && [[ -d "$TF2_DIR" && ! -f "$TF2_DIR/.fc-tf2-content-appid" ]]; then
+    say ""
+    warn "An existing Team Fortress 2 directory was found: $TF2_DIR"
+    warn "It may contain the full client installation from AppID ${TF2_CLIENT_APP_ID}."
+    say "The new installer uses the smaller dedicated-server content package (AppID ${TF2_APP_ID})."
+    say "Keeping the old files in place can waste disk space because SteamCMD does not remove unrelated files."
+    if ask "Move the existing directory to a timestamped backup and install the dedicated-server files cleanly?" Y; then
+        TF2_BACKUP_DIR="${TF2_DIR}.full-client-${TF2_CLIENT_APP_ID}-backup-$(date +%Y%m%d-%H%M%S)"
+        [[ ! -e "$TF2_BACKUP_DIR" ]] || die "Backup destination already exists: $TF2_BACKUP_DIR"
+        mv -- "$TF2_DIR" "$TF2_BACKUP_DIR"
+        TF2_INSTALL_CLEAN=1
+        say "Existing TF2 directory moved to: $TF2_BACKUP_DIR"
+        say "The backup is retained until you manually remove it after verifying the new install."
+    else
+        warn "Keeping the existing directory. Old full-client files may remain and disk usage may not decrease."
+    fi
+fi
+
 run_steamcmd_app "$FC_APP_ID" "Fortress Connected" "$FC_DIR" linux || die "Fortress Connected installation failed. Check the SteamCMD log: $LOG_FILE"
 if (( WANT_HL2 )); then
     run_steamcmd_app "$HL2_APP_ID" "Half-Life 2" "$HL2_DIR" linux || die "Half-Life 2 installation failed. Check the SteamCMD log: $LOG_FILE"
 fi
 if (( WANT_TF2 )); then
-    run_steamcmd_app "$TF2_APP_ID" "Team Fortress 2" "$TF2_DIR" linux || die "Team Fortress 2 installation failed. Check the SteamCMD log: $LOG_FILE"
+    run_steamcmd_app "$TF2_APP_ID" "Team Fortress 2 dedicated-server content" "$TF2_DIR" linux || die "Team Fortress 2 dedicated-server content installation failed. Check the SteamCMD log: $LOG_FILE"
+    if [[ -d "$TF2_DIR/tf" ]]; then
+        if (( TF2_INSTALL_CLEAN )); then
+            printf '%s\n' "$TF2_APP_ID" > "$TF2_DIR/.fc-tf2-content-appid"
+        fi
+        say "Verified TF2 content directory: $TF2_DIR/tf"
+    else
+        warn "The dedicated-server package did not produce the expected tf/ directory: $TF2_DIR/tf"
+        die "Team Fortress 2 content was not verified."
+    fi
 fi
 
 # Optional apps warn and continue so one unavailable optional licence/depot
@@ -463,7 +502,7 @@ if [[ ! -d "$FC_DIR/fc_tfsdk" ]]; then
 fi
 CFG_DIR="$FC_DIR/fc_tfsdk/cfg"
 if [[ -f "$CFG_DIR/server_example.cfg" && ! -e "$CFG_DIR/server.cfg" ]]; then
-    cp -n "$CFG_DIR/server_example.cfg" "$CFG_DIR/server.cfg"
+    cp "$CFG_DIR/server_example.cfg" "$CFG_DIR/server.cfg"
     say "Created server.cfg from FC's supplied server_example.cfg."
 elif [[ -f "$CFG_DIR/server.cfg" ]]; then
     say "Existing server.cfg preserved."
@@ -471,11 +510,11 @@ else
     warn "FC's server_example.cfg was not found; no server.cfg was created."
 fi
 if [[ -f "$CFG_DIR/mapcycle_default.txt" && ! -e "$CFG_DIR/mapcycle.txt" ]]; then
-    cp -n "$CFG_DIR/mapcycle_default.txt" "$CFG_DIR/mapcycle.txt"
+    cp "$CFG_DIR/mapcycle_default.txt" "$CFG_DIR/mapcycle.txt"
     say "Created mapcycle.txt from FC's supplied default."
 fi
 if [[ -f "$CFG_DIR/motd_default.txt" && ! -e "$CFG_DIR/motd.txt" ]]; then
-    cp -n "$CFG_DIR/motd_default.txt" "$CFG_DIR/motd.txt"
+    cp "$CFG_DIR/motd_default.txt" "$CFG_DIR/motd.txt"
     say "Created motd.txt from FC's supplied default."
 fi
 
@@ -499,6 +538,8 @@ say ""
 say "Selected game content is installed in separate directories under:"
 say "  $STEAM_COMMON_DIR"
 say "FC's own fc_tfsdk/content mount-definition files have been left intact."
+say "No Workshop items were requested or downloaded by this installer."
+say "Steam Workshop content, when downloaded separately, is stored under steamapps/workshop/content/."
 say ""
 say "IMPORTANT: this version does not register a systemd service or guess the dedicated-server launch command."
 say "We still need to verify dedicated-mode startup against the installed FC build before automating headless startup."
