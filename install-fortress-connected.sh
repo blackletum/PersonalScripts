@@ -1,13 +1,14 @@
 #!/usr/bin/env bash
 # Fortress Connected Linux content installer
 # Inspired by Balimbanana's SourceScripts/unix/syndsinstall.sh.
-# This script installs the FC Steam app and selected Source-game content.
-# It intentionally does not guess an unverified dedicated-server launch command.
+# Installs Fortress Connected and selected Source-game content using SteamCMD.
+# Dedicated-server launch/service setup is intentionally not included until
+# the correct FC dedicated launch procedure has been verified.
 
 set -Eeuo pipefail
 umask 022
 
-readonly SCRIPT_VERSION="0.1.0"
+readonly SCRIPT_VERSION="0.1.1"
 readonly FC_APP_ID="3561600"
 readonly TF2_APP_ID="440"
 readonly HL2_APP_ID="220"
@@ -44,6 +45,38 @@ as_root() {
         "$@"
     else
         sudo "$@"
+    fi
+}
+
+run_steamcmd_app() {
+    local app_id="$1"
+    local app_name="$2"
+    local install_dir="$3"
+    local platform="${4:-linux}"
+    local -a steam_args
+
+    mkdir -p "$install_dir"
+
+    steam_args=(+@ShutdownOnFailedCommand 1)
+    if [[ "$platform" == "windows" ]]; then
+        steam_args+=(+@sSteamCmdForcePlatformType windows)
+    fi
+    # SteamCMD installs an app's files directly into force_install_dir.
+    # Therefore each app gets its own exact Steam installdir under
+    # steamapps/common, matching FC's mount layout.
+    steam_args+=(+force_install_dir "$install_dir" +login "$STEAM_USERNAME" +app_update "$app_id")
+    if (( VALIDATE )); then
+        steam_args+=(validate)
+    fi
+    steam_args+=(+quit)
+
+    info "Installing/updating ${app_name} (AppID ${app_id})"
+    say "  Destination: $install_dir"
+    if "$STEAMCMD" "${steam_args[@]}" </dev/tty 2>&1 | tee -a "$LOG_FILE"; then
+        return 0
+    else
+        warn "SteamCMD returned a failure while installing ${app_name}. See: $LOG_FILE"
+        return 1
     fi
 }
 
@@ -91,17 +124,30 @@ HOME_DIR="${HOME:-}"
 
 STEAM_LIBRARY="${FC_STEAM_LIBRARY:-$HOME_DIR/SteamLibrary}"
 STEAMCMD_DIR="${FC_STEAMCMD_DIR:-$HOME_DIR/SteamCMD}"
+[[ "$STEAM_LIBRARY" == /* ]] || die "FC_STEAM_LIBRARY must be an absolute path."
+[[ "$STEAMCMD_DIR" == /* ]] || die "FC_STEAMCMD_DIR must be an absolute path."
+
+STEAM_COMMON_DIR="$STEAM_LIBRARY/steamapps/common"
 LOG_DIR="$STEAM_LIBRARY/logs"
 STEAMCMD="$STEAMCMD_DIR/steamcmd.sh"
-FC_DIR="$STEAM_LIBRARY/steamapps/common/Fortress Connected"
+
+# These directory names come from each Steam app's installdir metadata.
+FC_DIR="$STEAM_COMMON_DIR/Fortress Connected"
+TF2_DIR="$STEAM_COMMON_DIR/Team Fortress 2"
+HL2_DIR="$STEAM_COMMON_DIR/Half-Life 2"
+CSS_DIR="$STEAM_COMMON_DIR/Counter-Strike Source"
+HL2DM_DIR="$STEAM_COMMON_DIR/Half-Life 2 Deathmatch"
+EZ1_DIR="$STEAM_COMMON_DIR/Entropy Zero"
+EZ2_DIR="$STEAM_COMMON_DIR/EntropyZero2"
+L4D2_DIR="$STEAM_COMMON_DIR/Left 4 Dead 2"
 
 info "Install locations"
 say "  Steam library: $STEAM_LIBRARY"
-say "  SteamCMD:     $STEAMCMD_DIR"
-say "  FC directory: $FC_DIR"
+say "  SteamCMD:      $STEAMCMD_DIR"
+say "  FC directory:  $FC_DIR"
 say ""
 
-mkdir -p "$STEAM_LIBRARY" "$STEAMCMD_DIR" "$LOG_DIR"
+mkdir -p "$STEAM_COMMON_DIR" "$STEAMCMD_DIR" "$LOG_DIR"
 [[ -w "$STEAM_LIBRARY" && -w "$STEAMCMD_DIR" ]] || die "The selected install directories are not writable by the current account."
 
 info "Installing SteamCMD runtime dependencies (APT)"
@@ -126,7 +172,7 @@ fi
 # Bootstrap SteamCMD itself before asking it to install any games.
 "$STEAMCMD" +quit </dev/tty
 
-# Some Source dedicated-server setups look for steamclient.so at this path.
+# Some Source-engine runtimes look for steamclient.so at this location.
 if [[ -f "$STEAMCMD_DIR/linux64/steamclient.so" ]]; then
     mkdir -p "$HOME_DIR/.steam/sdk64"
     ln -sfn "$STEAMCMD_DIR/linux64/steamclient.so" "$HOME_DIR/.steam/sdk64/steamclient.so"
@@ -135,7 +181,7 @@ fi
 say ""
 say "The installer will use your own Steam account."
 say "The account must have access to Fortress Connected (AppID ${FC_APP_ID}) and own the paid game content you choose to install."
-say "SteamCMD will handle the password and Steam Guard prompts; this script never asks for or stores your password."
+say "SteamCMD handles password and Steam Guard prompts; this script never asks for or stores your password."
 say ""
 read -r -p "Steam account username: " STEAM_USERNAME </dev/tty
 [[ -n "$STEAM_USERNAME" ]] || die "A Steam username is required."
@@ -156,7 +202,7 @@ say ""
 say "Required content (always installed):"
 say "  - Fortress Connected (AppID ${FC_APP_ID})"
 say "  - Team Fortress 2 (AppID ${TF2_APP_ID})"
-say "  - Half-Life 2 (AppID ${HL2_APP_ID}; includes Episodes One and Two in the post-20th-anniversary release)"
+say "  - Half-Life 2 (AppID ${HL2_APP_ID}; Episodes One and Two are included in the post-20th-anniversary release)"
 say ""
 say "Optional FC mount content. Choose what this machine needs:"
 WANT_CSS=0
@@ -166,12 +212,15 @@ WANT_EZ2=0
 WANT_L4D2=0
 ask "Install Counter-Strike: Source?" N && WANT_CSS=1
 ask "Install Half-Life 2: Deathmatch?" N && WANT_HL2DM=1
-ask "Install Entropy: Zero 1? (Windows content depot; SteamCMD will be forced to download Windows files)" N && WANT_EZ1=1
+ask "Install Entropy: Zero 1? (Steam currently supplies Windows content for this app)" N && WANT_EZ1=1
 ask "Install Entropy: Zero 2?" N && WANT_EZ2=1
 ask "Install Left 4 Dead 2? (requires ownership on this Steam account)" N && WANT_L4D2=1
 
 say ""
-say "The following will be installed into the same Steam library so FC's supplied mount definitions can locate them:"
+say "The selected games will be installed into separate directories under:"
+say "  $STEAM_COMMON_DIR"
+say "This preserves the folder layout expected by FC's supplied mount definitions."
+say ""
 say "  Required: Fortress Connected, Team Fortress 2, Half-Life 2"
 (( WANT_CSS ))   && say "  Optional: Counter-Strike: Source"
 (( WANT_HL2DM )) && say "  Optional: Half-Life 2: Deathmatch"
@@ -188,54 +237,27 @@ fi
 
 LOG_FILE="$LOG_DIR/steamcmd-install-$(date +%Y%m%d-%H%M%S).log"
 
-build_app_update_args() {
-    local -n app_ids_ref="$1"
-    local -n args_ref="$2"
-    local app_id
-    for app_id in "${app_ids_ref[@]}"; do
-        args_ref+=(+app_update "$app_id")
-        if (( VALIDATE )); then
-            args_ref+=(validate)
-        fi
-    done
-}
+# Required apps fail the install immediately if SteamCMD fails.
+run_steamcmd_app "$FC_APP_ID" "Fortress Connected" "$FC_DIR" linux || die "Fortress Connected installation failed. Check the SteamCMD log: $LOG_FILE"
+run_steamcmd_app "$TF2_APP_ID" "Team Fortress 2" "$TF2_DIR" linux || die "Team Fortress 2 installation failed. Check the SteamCMD log: $LOG_FILE"
+run_steamcmd_app "$HL2_APP_ID" "Half-Life 2" "$HL2_DIR" linux || die "Half-Life 2 installation failed. Check the SteamCMD log: $LOG_FILE"
 
-run_steamcmd() {
-    local -a steam_args=("$@")
-    say ""
-    info "Running SteamCMD. Complete any password / Steam Guard prompts in the terminal."
-    say "Log file: $LOG_FILE"
-    if "$STEAMCMD" "${steam_args[@]}" </dev/tty 2>&1 | tee -a "$LOG_FILE"; then
-        return 0
-    else
-        warn "SteamCMD returned a non-zero exit status. Review the log: $LOG_FILE"
-        return 1
-    fi
-}
-
-LINUX_APPS=("$FC_APP_ID" "$TF2_APP_ID" "$HL2_APP_ID")
-(( WANT_CSS ))   && LINUX_APPS+=("$CSS_APP_ID")
-(( WANT_HL2DM )) && LINUX_APPS+=("$HL2DM_APP_ID")
-(( WANT_EZ2 ))   && LINUX_APPS+=("$EZ2_APP_ID")
-(( WANT_L4D2 ))  && LINUX_APPS+=("$L4D2_APP_ID")
-
-LINUX_ARGS=(+force_install_dir "$STEAM_LIBRARY" +login "$STEAM_USERNAME")
-build_app_update_args LINUX_APPS LINUX_ARGS
-LINUX_ARGS+=(+quit)
-
-if ! run_steamcmd "${LINUX_ARGS[@]}"; then
-    warn "SteamCMD reported a failure during the Linux depot downloads. The script will still check whether FC was installed."
+# Optional apps warn and continue so one unavailable optional licence/depot
+# does not discard already completed required downloads.
+if (( WANT_CSS )); then
+    run_steamcmd_app "$CSS_APP_ID" "Counter-Strike: Source" "$CSS_DIR" linux || warn "Counter-Strike: Source was not installed successfully."
 fi
-
+if (( WANT_HL2DM )); then
+    run_steamcmd_app "$HL2DM_APP_ID" "Half-Life 2: Deathmatch" "$HL2DM_DIR" linux || warn "Half-Life 2: Deathmatch was not installed successfully."
+fi
 if (( WANT_EZ1 )); then
-    # Entropy: Zero 1 is currently Windows-only on Steam. Its game assets are
-    # platform-neutral Source content, so fetch the Windows content depot.
-    WIN_ARGS=(+@sSteamCmdForcePlatformType windows +force_install_dir "$STEAM_LIBRARY" +login "$STEAM_USERNAME" +app_update "$EZ1_APP_ID")
-    if (( VALIDATE )); then WIN_ARGS+=(validate); fi
-    WIN_ARGS+=(+quit)
-    if ! run_steamcmd "${WIN_ARGS[@]}"; then
-        warn "SteamCMD reported a failure downloading Entropy: Zero 1. Review the log."
-    fi
+    run_steamcmd_app "$EZ1_APP_ID" "Entropy: Zero 1" "$EZ1_DIR" windows || warn "Entropy: Zero 1 was not installed successfully."
+fi
+if (( WANT_EZ2 )); then
+    run_steamcmd_app "$EZ2_APP_ID" "Entropy: Zero 2" "$EZ2_DIR" linux || warn "Entropy: Zero 2 was not installed successfully."
+fi
+if (( WANT_L4D2 )); then
+    run_steamcmd_app "$L4D2_APP_ID" "Left 4 Dead 2" "$L4D2_DIR" linux || warn "Left 4 Dead 2 was not installed successfully."
 fi
 
 info "Checking the Fortress Connected installation"
@@ -272,13 +294,12 @@ say "Steam library: $STEAM_LIBRARY"
 say "FC game files: $FC_DIR"
 say "SteamCMD log:  $LOG_FILE"
 say ""
-say "Selected game content is installed in the same Steam library under:"
-say "  $STEAM_LIBRARY/steamapps/common/"
+say "Selected game content is installed in separate directories under:"
+say "  $STEAM_COMMON_DIR"
 say "FC's own fc_tfsdk/content mount-definition files have been left intact."
 say ""
-say "IMPORTANT: this first version does not register a systemd service or guess the dedicated-server launch command."
-say "The current public Steam configuration documents the Linux game launch executable, but does not publish a dedicated-server launch option."
-say "Before we automate headless startup, we need to verify the correct dedicated-mode binary/arguments against the installed FC build."
+say "IMPORTANT: this version does not register a systemd service or guess the dedicated-server launch command."
+say "We still need to verify dedicated-mode startup against the installed FC build before automating headless startup."
 say ""
-say "You can rerun this script later to add more optional game content or update the installed apps."
+say "You can rerun this script later to update installed apps or add optional game content."
 say "============================================================"
